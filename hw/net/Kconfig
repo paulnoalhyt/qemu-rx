@@ -136,6 +136,13 @@ config ROCKER
 config CAN_BUS
     bool
 
+config RX_CAN
+    bool
+    select CAN_BUS
+
+config RX_ETHER
+    bool
+
 config CAN_SJA1000
     bool
     default y if PCI_DEVICES

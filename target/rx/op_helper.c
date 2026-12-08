@@ -21,13 +21,11 @@
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
+#include "rx-ldst.h"
 #include "accel/tcg/cpu-loop.h"
 #include "fpu/softfloat.h"
 #include "tcg/debug-assert.h"
 
-static inline G_NORETURN
-void raise_exception(CPURXState *env, int index,
-                     uintptr_t retaddr);
 
 static void _set_psw(CPURXState *env, uint32_t psw, uint32_t rte)
 {
@@ -70,7 +68,7 @@ uint32_t helper_pack_psw(CPURXState *env)
     } while (0)
 
 /* fp operations */
-static void update_fpsw(CPURXState *env, float32 ret, uintptr_t retaddr)
+void rx_update_fpsw(CPURXState *env, float32 ret, uintptr_t retaddr)
 {
     int xcpt, cause, enable;
 
@@ -115,7 +113,7 @@ static void update_fpsw(CPURXState *env, float32 ret, uintptr_t retaddr)
         enable = FIELD_EX32(env->fpsw, FPSW, ENABLE);
         enable |= 1 << 5; /* CE always enabled */
         if (cause & enable) {
-            raise_exception(env, 21, retaddr);
+            rx_raise_exception(env, 25, retaddr);
         }
     }
 }
@@ -132,7 +130,7 @@ void helper_set_fpsw(CPURXState *env, uint32_t val)
     fpsw |= 0x7fffff03;
     val &= ~0x80000000;
     fpsw &= val;
-    FIELD_DP32(fpsw, FPSW, FS, FIELD_EX32(fpsw, FPSW, FLAGS) != 0);
+    fpsw = FIELD_DP32(fpsw, FPSW, FS, FIELD_EX32(fpsw, FPSW, FLAGS) != 0);
     env->fpsw = fpsw;
     set_float_rounding_mode(roundmode[FIELD_EX32(env->fpsw, FPSW, RM)],
                             &env->fp_status);
@@ -143,7 +141,7 @@ void helper_set_fpsw(CPURXState *env, uint32_t val)
     {                                                               \
         float32 ret;                                                \
         ret = func(t0, t1, &env->fp_status);                        \
-        update_fpsw(env, *(uint32_t *)&ret, GETPC());               \
+        rx_update_fpsw(env, *(uint32_t *)&ret, GETPC());               \
         return ret;                                                 \
     }
 
@@ -156,7 +154,7 @@ void helper_fcmp(CPURXState *env, float32 t0, float32 t1)
 {
     int st;
     st = float32_compare(t0, t1, &env->fp_status);
-    update_fpsw(env, 0, GETPC());
+    rx_update_fpsw(env, 0, GETPC());
     env->psw_z = 1;
     env->psw_s = env->psw_o = 0;
     switch (st) {
@@ -176,7 +174,7 @@ uint32_t helper_ftoi(CPURXState *env, float32 t0)
 {
     uint32_t ret;
     ret = float32_to_int32_round_to_zero(t0, &env->fp_status);
-    update_fpsw(env, ret, GETPC());
+    rx_update_fpsw(env, ret, GETPC());
     return ret;
 }
 
@@ -184,7 +182,7 @@ uint32_t helper_round(CPURXState *env, float32 t0)
 {
     uint32_t ret;
     ret = float32_to_int32(t0, &env->fp_status);
-    update_fpsw(env, ret, GETPC());
+    rx_update_fpsw(env, ret, GETPC());
     return ret;
 }
 
@@ -192,7 +190,7 @@ float32 helper_itof(CPURXState *env, uint32_t t0)
 {
     float32 ret;
     ret = int32_to_float32(t0, &env->fp_status);
-    update_fpsw(env, ret, GETPC());
+    rx_update_fpsw(env, ret, GETPC());
     return ret;
 }
 
@@ -218,20 +216,38 @@ void helper_scmpu(CPURXState *env)
 static uint32_t (* const cpu_ldufn[])(CPUArchState *env,
                                      abi_ptr ptr,
                                      uintptr_t retaddr) = {
-    cpu_ldub_data_ra, cpu_lduw_le_data_ra, cpu_ldl_le_data_ra,
+    cpu_ldub_data_ra, rx_lduw_data_ra, rx_ldl_data_ra,
 };
 
-static uint32_t (* const cpu_ldfn[])(CPUArchState *env,
-                                     abi_ptr ptr,
-                                     uintptr_t retaddr) = {
-    cpu_ldub_data_ra, cpu_lduw_le_data_ra, cpu_ldl_le_data_ra,
+static int32_t cpu_ldsb_data_ra_w(CPUArchState *env, abi_ptr ptr,
+                                  uintptr_t retaddr)
+{
+    return (int8_t)cpu_ldub_data_ra(env, ptr, retaddr);
+}
+
+static int32_t cpu_ldsw_data_ra_w(CPUArchState *env, abi_ptr ptr,
+                                  uintptr_t retaddr)
+{
+    return (int16_t)rx_lduw_data_ra(env, ptr, retaddr);
+}
+
+static int32_t cpu_ldsl_data_ra_w(CPUArchState *env, abi_ptr ptr,
+                                  uintptr_t retaddr)
+{
+    return (int32_t)rx_ldl_data_ra(env, ptr, retaddr);
+}
+
+static int32_t (* const cpu_ldfn[])(CPUArchState *env,
+                                    abi_ptr ptr,
+                                    uintptr_t retaddr) = {
+    cpu_ldsb_data_ra_w, cpu_ldsw_data_ra_w, cpu_ldsl_data_ra_w,
 };
 
 static void (* const cpu_stfn[])(CPUArchState *env,
                                  abi_ptr ptr,
                                  uint32_t val,
                                  uintptr_t retaddr) = {
-    cpu_stb_data_ra, cpu_stw_le_data_ra, cpu_stl_le_data_ra,
+    cpu_stb_data_ra, rx_stw_data_ra, rx_stl_data_ra,
 };
 
 void helper_sstr(CPURXState *env, uint32_t sz)
@@ -363,22 +379,6 @@ void helper_rmpa(CPURXState *env, uint32_t sz)
     env->regs[4] = result_l & 0xffffffff;
 }
 
-void helper_racw(CPURXState *env, uint32_t imm)
-{
-    int64_t acc;
-    acc = env->acc;
-    acc <<= (imm + 1);
-    acc += 0x0000000080000000LL;
-    if (acc > 0x00007fff00000000LL) {
-        acc = 0x00007fff00000000LL;
-    } else if (acc < -0x800000000000LL) {
-        acc = -0x800000000000LL;
-    } else {
-        acc &= 0xffffffff00000000LL;
-    }
-    env->acc = acc;
-}
-
 void helper_satr(CPURXState *env)
 {
     if (env->psw_o >> 31) {
@@ -420,9 +420,8 @@ uint32_t helper_divu(CPURXState *env, uint32_t num, uint32_t den)
 }
 
 /* exception */
-static inline G_NORETURN
-void raise_exception(CPURXState *env, int index,
-                     uintptr_t retaddr)
+G_NORETURN void rx_raise_exception(CPURXState *env, int index,
+                                uintptr_t retaddr)
 {
     CPUState *cs = env_cpu(env);
 
@@ -432,17 +431,17 @@ void raise_exception(CPURXState *env, int index,
 
 G_NORETURN void helper_raise_privilege_violation(CPURXState *env)
 {
-    raise_exception(env, 20, GETPC());
+    rx_raise_exception(env, 20, GETPC());
 }
 
 G_NORETURN void helper_raise_access_fault(CPURXState *env)
 {
-    raise_exception(env, 21, GETPC());
+    rx_raise_exception(env, 21, GETPC());
 }
 
 G_NORETURN void helper_raise_illegal_instruction(CPURXState *env)
 {
-    raise_exception(env, 23, GETPC());
+    rx_raise_exception(env, 23, GETPC());
 }
 
 G_NORETURN void helper_wait(CPURXState *env)
@@ -452,15 +451,15 @@ G_NORETURN void helper_wait(CPURXState *env)
     cs->halted = 1;
     env->in_sleep = 1;
     env->psw_i = 1;
-    raise_exception(env, EXCP_HLT, 0);
+    rx_raise_exception(env, EXCP_HLT, 0);
 }
 
 G_NORETURN void helper_rxint(CPURXState *env, uint32_t vec)
 {
-    raise_exception(env, 0x100 + vec, 0);
+    rx_raise_exception(env, 0x100 + vec, 0);
 }
 
 G_NORETURN void helper_rxbrk(CPURXState *env)
 {
-    raise_exception(env, 0x100, 0);
+    rx_raise_exception(env, 0x100, 0);
 }

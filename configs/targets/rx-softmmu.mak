@@ -1,5 +1,5 @@
 TARGET_ARCH=rx
-TARGET_XML_FILES= rx-core.xml
+TARGET_XML_FILES= rx-core.xml rx-v3.xml
 # all boards require libfdt
 TARGET_NEED_FDT=y
 TARGET_LONG_BITS=32

@@ -442,3 +442,6 @@ iommu_testdev_dma_read(uint64_t gva, uint32_t len) "gva=0x%" PRIx64 " len=%u"
 iommu_testdev_dma_verify(uint32_t expected, uint32_t actual) "expected=0x%x actual=0x%x"
 iommu_testdev_dma_result(uint32_t result) "DMA completed result=0x%x"
 iommu_testdev_dma_armed(bool armed) "armed=%d"
+
+# rx72n_sysctl.c
+rx72n_sysctl_clocks(uint64_t sys, uint64_t iclk, uint64_t pclka, uint64_t pclkb) "system clock %" PRIu64 " Hz, ICLK %" PRIu64 " PCLKA %" PRIu64 " PCLKB %" PRIu64

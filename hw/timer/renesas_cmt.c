@@ -27,6 +27,8 @@
 #include "hw/core/registerfields.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/timer/renesas_cmt.h"
+#include "hw/core/qdev-clock.h"
+#include "qemu/host-utils.h"
 #include "migration/vmstate.h"
 
 /*
@@ -44,95 +46,135 @@ REG16(CMSTR, 0)
   FIELD(CMSTR, STR0, 0, 1)
   FIELD(CMSTR, STR1, 1, 1)
   FIELD(CMSTR, STR,  0, 2)
-/* This addeess is channel offset */
 REG16(CMCR, 0)
   FIELD(CMCR, CKS,  0, 2)
   FIELD(CMCR, CMIE, 6, 1)
 REG16(CMCNT, 2)
 REG16(CMCOR, 4)
 
-static void update_events(RCMTState *cmt, int ch)
-{
-    int64_t next_time;
+/*
+ * CMT: two 16-bit channels per unit.  CMCNT counts up at PCLK / (8, 32,
+ * 128, 512); when it matches CMCOR it is cleared to 0 on the next count
+ * and a compare match interrupt (CMI) is requested.  The period is
+ * therefore (CMCOR + 1) counts.
+ */
 
-    if ((cmt->cmstr & (1 << ch)) == 0) {
-        /* count disable, so not happened next event. */
-        return;
-    }
-    next_time = cmt->cmcor[ch] - cmt->cmcnt[ch];
-    next_time *= NANOSECONDS_PER_SECOND;
-    next_time /= cmt->input_freq;
-    /*
-     * CKS -> div rate
-     *  0 -> 8 (1 << 3)
-     *  1 -> 32 (1 << 5)
-     *  2 -> 128 (1 << 7)
-     *  3 -> 512 (1 << 9)
-     */
-    next_time *= 1 << (3 + FIELD_EX16(cmt->cmcr[ch], CMCR, CKS) * 2);
-    next_time += qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    timer_mod(&cmt->timer[ch], next_time);
+static uint64_t cmt_divider(RCMTState *cmt, int ch)
+{
+    return 1ULL << (3 + FIELD_EX16(cmt->cmcr[ch], CMCR, CKS) * 2);
 }
 
-static int64_t read_cmcnt(RCMTState *cmt, int ch)
+static bool cmt_running(RCMTState *cmt, int ch)
 {
-    int64_t delta, now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    return cmt->cmstr & (1 << ch);
+}
 
-    if (cmt->cmstr & (1 << ch)) {
-        delta = (now - cmt->tick[ch]);
-        delta /= NANOSECONDS_PER_SECOND;
-        delta /= cmt->input_freq;
-        delta /= 1 << (3 + FIELD_EX16(cmt->cmcr[ch], CMCR, CKS) * 2);
-        cmt->tick[ch] = now;
-        return cmt->cmcnt[ch] + delta;
-    } else {
-        return cmt->cmcnt[ch];
+/* nanoseconds for n counts */
+static uint64_t cmt_counts_to_ns(RCMTState *cmt, int ch, uint64_t n)
+{
+    uint64_t ticks = n * cmt_divider(cmt, ch);
+
+    if (cmt->pclk && clock_has_source(cmt->pclk) && clock_get(cmt->pclk)) {
+        return clock_ticks_to_ns(cmt->pclk, ticks);
     }
+    if (cmt->input_freq == 0) {
+        return 0;
+    }
+    return muldiv64(ticks, NANOSECONDS_PER_SECOND, cmt->input_freq);
+}
+
+/* number of whole counts elapsed in ns */
+static uint64_t cmt_ns_to_counts(RCMTState *cmt, int ch, uint64_t ns)
+{
+    uint64_t one = cmt_counts_to_ns(cmt, ch, 1 << 16);
+
+    if (one == 0) {
+        return 0;
+    }
+    /* use the time of 65536 counts to keep precision */
+    return muldiv64(ns, 1 << 16, one);
+}
+
+static bool cmt_clock_valid(RCMTState *cmt)
+{
+    if (cmt->pclk && clock_has_source(cmt->pclk)) {
+        return clock_get(cmt->pclk) != 0;
+    }
+    return cmt->input_freq != 0;
+}
+
+/* bring cmcnt up to date, handling wrap around at CMCOR */
+static void cmt_sync(RCMTState *cmt, int ch)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t counts, period, pos;
+
+    if (!cmt_running(cmt, ch) || !cmt_clock_valid(cmt)) {
+        cmt->tick[ch] = now;
+        return;
+    }
+    counts = cmt_ns_to_counts(cmt, ch, now - cmt->tick[ch]);
+    if (counts == 0) {
+        return;
+    }
+    period = (uint64_t)cmt->cmcor[ch] + 1;
+    if (cmt->cmcnt[ch] > cmt->cmcor[ch]) {
+        /* counting up to 0xffff, then wraps to 0 */
+        uint64_t to_wrap = 0x10000 - cmt->cmcnt[ch];
+        if (counts < to_wrap) {
+            pos = cmt->cmcnt[ch] + counts;
+        } else {
+            pos = (counts - to_wrap) % period;
+        }
+    } else {
+        pos = (cmt->cmcnt[ch] + counts) % period;
+    }
+    cmt->cmcnt[ch] = pos;
+    cmt->tick[ch] += cmt_counts_to_ns(cmt, ch, counts);
+}
+
+static void update_events(RCMTState *cmt, int ch)
+{
+    uint64_t remain;
+
+    if (!cmt_running(cmt, ch) || !cmt_clock_valid(cmt)) {
+        timer_del(&cmt->timer[ch]);
+        return;
+    }
+    if (cmt->cmcnt[ch] <= cmt->cmcor[ch]) {
+        remain = (uint64_t)cmt->cmcor[ch] - cmt->cmcnt[ch] + 1;
+    } else {
+        remain = 0x10000 - cmt->cmcnt[ch] + cmt->cmcor[ch] + 1;
+    }
+    cmt->next[ch] = cmt->tick[ch] + cmt_counts_to_ns(cmt, ch, remain);
+    timer_mod(&cmt->timer[ch], cmt->next[ch]);
 }
 
 static uint64_t cmt_read(void *opaque, hwaddr offset, unsigned size)
 {
     RCMTState *cmt = opaque;
     int ch = offset / 0x08;
-    uint64_t ret;
 
     if (offset == A_CMSTR) {
-        ret = 0;
-        ret = FIELD_DP16(ret, CMSTR, STR,
-                         FIELD_EX16(cmt->cmstr, CMSTR, STR));
-        return ret;
-    } else {
-        offset &= 0x07;
-        if (ch == 0) {
-            offset -= 0x02;
-        }
-        switch (offset) {
-        case A_CMCR:
-            ret = 0;
-            ret = FIELD_DP16(ret, CMCR, CKS,
-                             FIELD_EX16(cmt->cmstr, CMCR, CKS));
-            ret = FIELD_DP16(ret, CMCR, CMIE,
-                             FIELD_EX16(cmt->cmstr, CMCR, CMIE));
-            return ret;
-        case A_CMCNT:
-            return read_cmcnt(cmt, ch);
-        case A_CMCOR:
-            return cmt->cmcor[ch];
-        }
+        return FIELD_EX16(cmt->cmstr, CMSTR, STR);
+    }
+    offset &= 0x07;
+    if (ch == 0) {
+        offset -= 0x02;
+    }
+    switch (offset) {
+    case A_CMCR:
+        return cmt->cmcr[ch];
+    case A_CMCNT:
+        cmt_sync(cmt, ch);
+        return cmt->cmcnt[ch];
+    case A_CMCOR:
+        return cmt->cmcor[ch];
     }
     qemu_log_mask(LOG_UNIMP, "renesas_cmt: Register 0x%" HWADDR_PRIX " "
                              "not implemented\n",
                   offset);
-    return UINT64_MAX;
-}
-
-static void start_stop(RCMTState *cmt, int ch, int st)
-{
-    if (st) {
-        update_events(cmt, ch);
-    } else {
-        timer_del(&cmt->timer[ch]);
-    }
+    return 0;
 }
 
 static void cmt_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
@@ -141,43 +183,46 @@ static void cmt_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
     int ch = offset / 0x08;
 
     if (offset == A_CMSTR) {
+        int i;
+        for (i = 0; i < CMT_CH; i++) {
+            cmt_sync(cmt, i);
+        }
         cmt->cmstr = FIELD_EX16(val, CMSTR, STR);
-        start_stop(cmt, 0, FIELD_EX16(cmt->cmstr, CMSTR, STR0));
-        start_stop(cmt, 1, FIELD_EX16(cmt->cmstr, CMSTR, STR1));
-    } else {
-        offset &= 0x07;
-        if (ch == 0) {
-            offset -= 0x02;
+        for (i = 0; i < CMT_CH; i++) {
+            cmt->tick[i] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            update_events(cmt, i);
         }
-        switch (offset) {
-        case A_CMCR:
-            cmt->cmcr[ch] = FIELD_DP16(cmt->cmcr[ch], CMCR, CKS,
-                                       FIELD_EX16(val, CMCR, CKS));
-            cmt->cmcr[ch] = FIELD_DP16(cmt->cmcr[ch], CMCR, CMIE,
-                                       FIELD_EX16(val, CMCR, CMIE));
-            break;
-        case 2:
-            cmt->cmcnt[ch] = val;
-            break;
-        case 4:
-            cmt->cmcor[ch] = val;
-            break;
-        default:
-            qemu_log_mask(LOG_UNIMP, "renesas_cmt: Register 0x%" HWADDR_PRIX " "
-                                     "not implemented\n",
-                          offset);
-            return;
-        }
-        if (FIELD_EX16(cmt->cmstr, CMSTR, STR) & (1 << ch)) {
-            update_events(cmt, ch);
-        }
+        return;
     }
+    offset &= 0x07;
+    if (ch == 0) {
+        offset -= 0x02;
+    }
+    cmt_sync(cmt, ch);
+    switch (offset) {
+    case A_CMCR:
+        cmt->cmcr[ch] = val & (R_CMCR_CKS_MASK | R_CMCR_CMIE_MASK | 0x80);
+        break;
+    case A_CMCNT:
+        cmt->cmcnt[ch] = val;
+        break;
+    case A_CMCOR:
+        cmt->cmcor[ch] = val;
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "renesas_cmt: Register 0x%" HWADDR_PRIX " "
+                                 "not implemented\n",
+                      offset);
+        return;
+    }
+    cmt->tick[ch] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    update_events(cmt, ch);
 }
 
 static const MemoryRegionOps cmt_ops = {
     .write = cmt_write,
     .read  = cmt_read,
-    .endianness = DEVICE_NATIVE_ENDIAN,
+    .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
         .min_access_size = 2,
         .max_access_size = 2,
@@ -190,8 +235,9 @@ static const MemoryRegionOps cmt_ops = {
 
 static void timer_events(RCMTState *cmt, int ch)
 {
+    /* compare match: counter wrapped to 0 at the timer deadline */
     cmt->cmcnt[ch] = 0;
-    cmt->tick[ch] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    cmt->tick[ch] = cmt->next[ch];
     update_events(cmt, ch);
     if (FIELD_EX16(cmt->cmcr[ch], CMCR, CMIE)) {
         qemu_irq_pulse(cmt->cmi[ch]);
@@ -212,6 +258,23 @@ static void timer_event1(void *opaque)
     timer_events(cmt, 1);
 }
 
+static void rcmt_clock_update(void *opaque, ClockEvent event)
+{
+    RCMTState *cmt = opaque;
+    int i;
+
+    if (event == ClockPreUpdate) {
+        for (i = 0; i < CMT_CH; i++) {
+            cmt_sync(cmt, i);
+        }
+    } else {
+        for (i = 0; i < CMT_CH; i++) {
+            cmt->tick[i] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            update_events(cmt, i);
+        }
+    }
+}
+
 static void rcmt_reset(DeviceState *dev)
 {
     RCMTState *cmt = RCMT(dev);
@@ -219,6 +282,8 @@ static void rcmt_reset(DeviceState *dev)
     cmt->cmcr[0] = cmt->cmcr[1] = 0;
     cmt->cmcnt[0] = cmt->cmcnt[1] = 0;
     cmt->cmcor[0] = cmt->cmcor[1] = 0xffff;
+    timer_del(&cmt->timer[0]);
+    timer_del(&cmt->timer[1]);
 }
 
 static void rcmt_init(Object *obj)
@@ -236,19 +301,23 @@ static void rcmt_init(Object *obj)
     }
     timer_init_ns(&cmt->timer[0], QEMU_CLOCK_VIRTUAL, timer_event0, cmt);
     timer_init_ns(&cmt->timer[1], QEMU_CLOCK_VIRTUAL, timer_event1, cmt);
+    cmt->pclk = qdev_init_clock_in(DEVICE(obj), "pclk", rcmt_clock_update,
+                                   cmt, ClockPreUpdate | ClockUpdate);
 }
 
 static const VMStateDescription vmstate_rcmt = {
     .name = "rx-cmt",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16(cmstr, RCMTState),
         VMSTATE_UINT16_ARRAY(cmcr, RCMTState, CMT_CH),
         VMSTATE_UINT16_ARRAY(cmcnt, RCMTState, CMT_CH),
         VMSTATE_UINT16_ARRAY(cmcor, RCMTState, CMT_CH),
         VMSTATE_INT64_ARRAY(tick, RCMTState, CMT_CH),
+        VMSTATE_INT64_ARRAY(next, RCMTState, CMT_CH),
         VMSTATE_TIMER_ARRAY(timer, RCMTState, CMT_CH),
+        VMSTATE_CLOCK(pclk, RCMTState),
         VMSTATE_END_OF_LIST()
     }
 };

@@ -11,6 +11,7 @@
 
 #include "qemu/timer.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/clock.h"
 #include "qom/object.h"
 
 #define TYPE_RENESAS_CMT "renesas-cmt"
@@ -29,13 +30,15 @@ struct RCMTState {
     /*< public >*/
 
     uint64_t input_freq;
+    Clock *pclk;
     MemoryRegion memory;
 
     uint16_t cmstr;
     uint16_t cmcr[CMT_CH];
     uint16_t cmcnt[CMT_CH];
     uint16_t cmcor[CMT_CH];
-    int64_t tick[CMT_CH];
+    int64_t tick[CMT_CH];       /* time at which cmcnt was sampled */
+    int64_t next[CMT_CH];       /* time of the next compare match */
     qemu_irq cmi[CMT_CH];
     QEMUTimer timer[CMT_CH];
 };

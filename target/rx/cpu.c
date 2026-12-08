@@ -26,9 +26,12 @@
 #include "exec/translation-block.h"
 #include "exec/target_page.h"
 #include "hw/core/loader.h"
+#include "hw/core/qdev-properties.h"
+#include "system/memory.h"
 #include "fpu/softfloat.h"
 #include "tcg/debug-assert.h"
 #include "accel/tcg/cpu-ops.h"
+#include "disas/disas-internal.h"
 
 static void rx_cpu_set_pc(CPUState *cs, vaddr value)
 {
@@ -51,6 +54,9 @@ static TCGTBCPUState rx_get_tb_cpu_state(CPUState *cs)
 
     flags = FIELD_DP32(flags, PSW, PM, env->psw_pm);
     flags = FIELD_DP32(flags, PSW, U, env->psw_u);
+    if (env->big_endian) {
+        flags |= RX_TBFLAG_BE;
+    }
 
     return (TCGTBCPUState){ .pc = env->pc, .flags = flags };
 }
@@ -75,7 +81,8 @@ static void rx_restore_state_to_opc(CPUState *cs,
 
 static bool rx_cpu_has_work(CPUState *cs)
 {
-    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIR);
+    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIR |
+                              CPU_INTERRUPT_NMI);
 }
 
 static int rx_cpu_mmu_index(CPUState *cs, bool ifunc)
@@ -99,11 +106,28 @@ static void rx_cpu_reset_hold(Object *obj, ResetType type)
     resetvec = rom_ptr(0xfffffffc, 4);
     if (resetvec) {
         /* In the case of kernel, it is ignored because it is not set. */
-        env->pc = ldl_le_p(resetvec);
+        env->pc = env->big_endian ? ldl_be_p(resetvec) : ldl_le_p(resetvec);
+    } else if (cs->as) {
+        /*
+         * The ROM blob data is released once it has been copied into a
+         * read-only memory region: read the vector from memory on later
+         * (system / software / watchdog) resets.
+         */
+        env->pc = env->big_endian ?
+            address_space_ldl_be(cs->as, 0xfffffffc,
+                                 MEMTXATTRS_UNSPECIFIED, NULL) :
+            address_space_ldl_le(cs->as, 0xfffffffc,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
     }
     rx_cpu_unpack_psw(env, 0, 1);
     env->regs[0] = env->isp = env->usp = 0;
     env->fpsw = 0;
+    env->extb = 0xffffff80;
+    /* double precision FPU */
+    set_float_2nan_prop_rule(float_2nan_prop_s_ab, &env->dfp_status);
+    set_float_default_nan_pattern(0b01000000, &env->dfp_status);
+    set_float_ftz_detection(float_ftz_before_rounding, &env->dfp_status);
+    rx_set_dpsw(env, 0x100);
     set_flush_to_zero(1, &env->fp_status);
     set_flush_inputs_to_zero(1, &env->fp_status);
     /*
@@ -153,6 +177,7 @@ static void rx_cpu_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    rx_cpu_register_gdb_regs(cs);
     qemu_init_vcpu(cs);
     cpu_reset(cs);
 
@@ -168,8 +193,19 @@ static void rx_cpu_set_irq(void *opaque, int no, int request)
     static const int mask[] = {
         [RX_CPU_IRQ] = CPU_INTERRUPT_HARD,
         [RX_CPU_FIR] = CPU_INTERRUPT_FIR,
+        [RX_CPU_NMI] = CPU_INTERRUPT_NMI,
     };
-    if (irq) {
+    if (no == RX_CPU_NMI) {
+        /* NMI is edge triggered: latch on assertion */
+        if (request) {
+            cpu_interrupt(cs, CPU_INTERRUPT_NMI);
+        }
+        return;
+    }
+    if (irq && no == RX_CPU_FIR) {
+        cpu->env.fir_irq = irq;
+        cpu_interrupt(cs, mask[no]);
+    } else if (irq) {
         cpu->env.req_irq = irq;
         cpu->env.req_ipl = (request >> 8) & 0x0f;
         cpu_interrupt(cs, mask[no]);
@@ -178,11 +214,37 @@ static void rx_cpu_set_irq(void *opaque, int no, int request)
     }
 }
 
+/*
+ * With big-endian data, instruction byte A is held at address A ^ 3 (see
+ * rx_code_ldub() in translate.c); read the code through the CPU's view.
+ */
+static int rx_be_read_memory(bfd_vma memaddr, bfd_byte *myaddr, int length,
+                             struct disassemble_info *info)
+{
+    CPUDebug *s = container_of(info, CPUDebug, info);
+    int i;
+
+    for (i = 0; i < length; i++) {
+        if (cpu_memory_rw_debug(s->cpu, (memaddr + i) ^ 3, myaddr + i, 1,
+                                false)) {
+            return EIO;
+        }
+    }
+    return 0;
+}
+
+static int print_insn_rx_be(bfd_vma addr, disassemble_info *info)
+{
+    info->read_memory_func = rx_be_read_memory;
+    return print_insn_rx(addr, info);
+}
+
 static void rx_cpu_disas_set_info(const CPUState *cpu, disassemble_info *info)
 {
     info->endian = BFD_ENDIAN_LITTLE;
     info->mach = bfd_mach_rx;
-    info->print_insn = print_insn_rx;
+    info->print_insn = RX_CPU(cpu)->env.big_endian ? print_insn_rx_be
+                                                    : print_insn_rx;
 }
 
 static bool rx_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
@@ -198,11 +260,17 @@ static bool rx_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
     return true;
 }
 
+static const Property rx_cpu_properties[] = {
+    DEFINE_PROP_BOOL("gnurx-dfpu-compat", RXCPU, env.gnurx_dfpu_compat,
+                     false),
+    DEFINE_PROP_BOOL("big-endian", RXCPU, env.big_endian, false),
+};
+
 static void rx_cpu_init(Object *obj)
 {
     RXCPU *cpu = RX_CPU(obj);
 
-    qdev_init_gpio_in(DEVICE(cpu), rx_cpu_set_irq, 2);
+    qdev_init_gpio_in(DEVICE(cpu), rx_cpu_set_irq, 3);
 }
 
 #include "hw/core/sysemu-cpu-ops.h"
@@ -245,6 +313,7 @@ static void rx_cpu_class_init(ObjectClass *klass, const void *data)
                                        &rcc->parent_phases);
 
     cc->class_by_name = rx_cpu_class_by_name;
+    device_class_set_props(dc, rx_cpu_properties);
     cc->dump_state = rx_cpu_dump_state;
     cc->set_pc = rx_cpu_set_pc;
     cc->get_pc = rx_cpu_get_pc;
@@ -274,10 +343,16 @@ static const TypeInfo rx62n_rx_cpu_info = {
     .parent = TYPE_RX_CPU,
 };
 
+static const TypeInfo rx72n_rx_cpu_info = {
+    .name = TYPE_RX72N_CPU,
+    .parent = TYPE_RX_CPU,
+};
+
 static void rx_cpu_register_types(void)
 {
     type_register_static(&rx_cpu_info);
     type_register_static(&rx62n_rx_cpu_info);
+    type_register_static(&rx72n_rx_cpu_info);
 }
 
 type_init(rx_cpu_register_types)

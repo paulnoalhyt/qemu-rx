@@ -7,6 +7,7 @@ rx_ss.add(gen)
 rx_ss.add(files(
   'translate.c',
   'op_helper.c',
+  'rxv3_helper.c',
   'helper.c',
   'cpu.c',
   'disas.c'))

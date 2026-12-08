@@ -65,6 +65,9 @@ config PPC_UIC
 config SH_INTC
     bool
 
+config RX72N_ICU
+    bool
+
 config RX_ICU
     bool
 

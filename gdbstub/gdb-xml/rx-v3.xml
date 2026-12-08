@@ -1,0 +1,33 @@
+<?xml version="1.0"?>
+<!-- Copying and distribution of this file, with or without modification,
+     are permitted in any medium without royalty provided the copyright
+     notice and this notice are preserved.  -->
+
+<!DOCTYPE feature SYSTEM "gdb-target.dtd">
+<feature name="org.qemu.gdb.rx.v3">
+  <reg name="acc0" bitsize="64" type="int64"/>
+  <reg name="acc0g" bitsize="32" type="int32"/>
+  <reg name="acc1" bitsize="64" type="int64"/>
+  <reg name="acc1g" bitsize="32" type="int32"/>
+  <reg name="extb" bitsize="32" type="data_ptr"/>
+  <reg name="dr0" bitsize="64" type="ieee_double"/>
+  <reg name="dr1" bitsize="64" type="ieee_double"/>
+  <reg name="dr2" bitsize="64" type="ieee_double"/>
+  <reg name="dr3" bitsize="64" type="ieee_double"/>
+  <reg name="dr4" bitsize="64" type="ieee_double"/>
+  <reg name="dr5" bitsize="64" type="ieee_double"/>
+  <reg name="dr6" bitsize="64" type="ieee_double"/>
+  <reg name="dr7" bitsize="64" type="ieee_double"/>
+  <reg name="dr8" bitsize="64" type="ieee_double"/>
+  <reg name="dr9" bitsize="64" type="ieee_double"/>
+  <reg name="dr10" bitsize="64" type="ieee_double"/>
+  <reg name="dr11" bitsize="64" type="ieee_double"/>
+  <reg name="dr12" bitsize="64" type="ieee_double"/>
+  <reg name="dr13" bitsize="64" type="ieee_double"/>
+  <reg name="dr14" bitsize="64" type="ieee_double"/>
+  <reg name="dr15" bitsize="64" type="ieee_double"/>
+  <reg name="dpsw" bitsize="32" type="uint32"/>
+  <reg name="dcmr" bitsize="32" type="uint32"/>
+  <reg name="decnt" bitsize="32" type="uint32"/>
+  <reg name="depc" bitsize="32" type="code_ptr"/>
+</feature>

@@ -32,3 +32,12 @@ xlnx_canfd_rx_fifo_filter_reject(char *path, uint32_t id, uint8_t dlc) "%s: Fram
 xlnx_canfd_rx_data(char *path, uint32_t id, uint8_t dlc, uint8_t flags) "%s: Frame: ID: 0x%08x DLC: 0x%02x CANFD Flag: 0x%02x"
 xlnx_canfd_tx_data(char *path, uint32_t id, uint8_t dlc, uint8_t flgas) "%s: Frame: ID: 0x%08x DLC: 0x%02x CANFD Flag: 0x%02x"
 xlnx_canfd_reset(char *path, uint32_t val) "%s: Resetting controller with value = 0x%08x"
+
+# rx_can.c
+rx_can_tx(uint32_t id, uint8_t dlc) "tx id 0x%08x dlc %u"
+rx_can_rx_mb(uint32_t id, int mb) "rx id 0x%08x -> mailbox %d"
+rx_can_rx_drop(uint32_t id) "rx id 0x%08x: no matching mailbox"
+rx_can_abort(int mb) "transmit abort mailbox %d"
+rx_can_mode(int mode, int sleep) "mode %d sleep %d"
+rx_can_irq(int n) "interrupt %d"
+rx_can_error_state(int state, int tec, int rec) "error state %d tec %d rec %d"

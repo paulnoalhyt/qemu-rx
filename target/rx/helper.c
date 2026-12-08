@@ -21,6 +21,7 @@
 #include "cpu.h"
 #include "exec/log.h"
 #include "accel/tcg/cpu-ldst.h"
+#include "rx-ldst.h"
 #include "hw/core/irq.h"
 #include "qemu/plugin.h"
 
@@ -48,6 +49,7 @@ void rx_cpu_do_interrupt(CPUState *cs)
     uint64_t last_pc = env->pc;
 
     env->in_sleep = 0;
+    env->lock_flag = 0;
 
     if (env->psw_u) {
         env->usp = env->regs[0];
@@ -57,21 +59,31 @@ void rx_cpu_do_interrupt(CPUState *cs)
     save_psw = rx_cpu_pack_psw(env);
     env->psw_pm = env->psw_i = env->psw_u = 0;
 
-    if (cpu_test_interrupt(cs, CPU_INTERRUPT_FIR)) {
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_NMI)) {
+        env->isp -= 4;
+        rx_stl_data_ra(env, env->isp, save_psw, 0);
+        env->isp -= 4;
+        rx_stl_data_ra(env, env->isp, env->pc, 0);
+        env->pc = rx_ldl_data_ra(env, env->extb + 30 * 4, 0);
+        env->psw_ipl = 15;
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_NMI);
+        qemu_plugin_vcpu_interrupt_cb(cs, last_pc);
+        qemu_log_mask(CPU_LOG_INT, "non-maskable interrupt raised\n");
+    } else if (cpu_test_interrupt(cs, CPU_INTERRUPT_FIR)) {
         env->bpc = env->pc;
         env->bpsw = save_psw;
         env->pc = env->fintv;
         env->psw_ipl = 15;
         cpu_reset_interrupt(cs, CPU_INTERRUPT_FIR);
-        qemu_set_irq(env->ack, env->ack_irq);
+        qemu_set_irq(env->ack, env->fir_irq);
         qemu_plugin_vcpu_interrupt_cb(cs, last_pc);
         qemu_log_mask(CPU_LOG_INT, "fast interrupt raised\n");
     } else if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
         env->isp -= 4;
-        cpu_stl_le_data(env, env->isp, save_psw);
+        rx_stl_data_ra(env, env->isp, save_psw, 0);
         env->isp -= 4;
-        cpu_stl_le_data(env, env->isp, env->pc);
-        env->pc = cpu_ldl_le_data(env, env->intb + env->ack_irq * 4);
+        rx_stl_data_ra(env, env->isp, env->pc, 0);
+        env->pc = rx_ldl_data_ra(env, env->intb + env->ack_irq * 4, 0);
         env->psw_ipl = env->ack_ipl;
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
         qemu_set_irq(env->ack, env->ack_irq);
@@ -82,14 +94,15 @@ void rx_cpu_do_interrupt(CPUState *cs)
         const char *expname = "unknown exception";
 
         env->isp -= 4;
-        cpu_stl_le_data(env, env->isp, save_psw);
+        rx_stl_data_ra(env, env->isp, save_psw, 0);
         env->isp -= 4;
-        cpu_stl_le_data(env, env->isp, env->pc);
+        rx_stl_data_ra(env, env->isp, env->pc, 0);
 
         if (vec < 0x100) {
-            env->pc = cpu_ldl_le_data(env, 0xffffff80 + vec * 4);
+            /* RXv2+: exception table base register (reset 0xffffff80) */
+            env->pc = rx_ldl_data_ra(env, env->extb + vec * 4, 0);
         } else {
-            env->pc = cpu_ldl_le_data(env, env->intb + (vec & 0xff) * 4);
+            env->pc = rx_ldl_data_ra(env, env->intb + (vec & 0xff) * 4, 0);
         }
 
         if (vec == 30) {
@@ -128,6 +141,10 @@ bool rx_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 {
     CPURXState *env = cpu_env(cs);
     int accept = 0;
+    /* non-maskable interrupt */
+    if (interrupt_request & CPU_INTERRUPT_NMI) {
+        accept = 1;
+    }
     /* hardware interrupt (Normal) */
     if ((interrupt_request & CPU_INTERRUPT_HARD) &&
         env->psw_i && (env->psw_ipl < env->req_ipl)) {

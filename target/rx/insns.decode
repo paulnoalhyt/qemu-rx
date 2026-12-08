@@ -299,10 +299,10 @@ JMP		0111 1111 0000 rs:4			&jreg
 # JSR rs
 JSR		0111 1111 0001 rs:4			&jreg
 
-# MACHI rs, rs2
-MACHI		1111 1101 0000 0100 rs:4 rs2:4
-# MACLO rs, rs2
-MACLO		1111 1101 0000 0101 rs:4 rs2:4
+# RXv2 DSP multiply / multiply-accumulate to A0/A1:
+# MULHI MULLO MULLH EMULA MACHI MACLO MACLH EMACA (sub=0)
+# MSBHI MSBLO MSBLH EMSBA (sub=1, op>=4)
+DSPMUL		1111 1101 0 sub:1 00 a:1 op:3 rs:4 rs2:4
 
 # MAX #imm, rd
 MAX_ir		1111 1101 0111 ..00 0100 ....		@b3_rd_li
@@ -347,7 +347,11 @@ MOV_ir		1111 1011 rd:4 .. 10			imm=%b2_li_2
 # MOV.<bwl> #imm, [rd]
 MOV_im		1111 1000 rd:4 .. sz:2			dsp=0 imm=%b2_li_2
 # MOV.<bwl> #imm, dsp8[rd]
-MOV_im		1111 1001 rd:4 .. sz:2 dsp:8		imm=%b3_li_10
+{
+  # DMOV.L/DMOV.D #imm32, DRHd/DRLd (RXv3)
+  DMOV_i	1111 1001 0000 0011 rd:4 sel:4
+  MOV_im	1111 1001 rd:4 .. sz:2 dsp:8		imm=%b3_li_10
+}
 # MOV.<bwl> #imm, dsp16[rd]
 MOV_im		1111 1010 rd:4 .. sz:2 .... .... .... .... \
 		imm=%b4_li_18 dsp=%b4_dsp_16
@@ -373,10 +377,16 @@ MOV_mm		1101 ldd:2 lds:2 rs:4 rd:4		sz=1
 MOV_mm		1110 ldd:2 lds:2 rs:4 rd:4		sz=2
 # MOV.l rs, [rd+]
 # MOV.l rs, [-rd]
-MOV_rp		1111 1101 0010 0 ad:1 sz:2 rd:4 rs:4
+{
+  MOVCO		1111 1101 0010 0111 rd:4 rs:4
+  MOV_rp	1111 1101 0010 0 ad:1 sz:2 rd:4 rs:4
+}
 # MOV.l [rs+], rd
 # MOV.l [-rs], rd
-MOV_pr		1111 1101 0010 1 ad:1 sz:2 rd:4 rs:4
+{
+  MOVLI		1111 1101 0010 1111 rs:4 rd:4
+  MOV_pr	1111 1101 0010 1 ad:1 sz:2 rd:4 rs:4
+}
 
 # MOVU.<bw> dsp5[rs], rd
 MOVU_mr		1011 sz:1 ... . rs:3 . rd:3		dsp=%b2_dsp5_3
@@ -405,23 +415,14 @@ MUL_mr		0000 0110 ..00 11.. .... ....		@b3_rd_ld
 # MOV rs, rs2, rd
 MUL_rrr		1111 1111 0011 .... .... ....		@b3_rd_rs_rs2
 
-# MULHI rs, rs2
-MULHI		1111 1101 0000 0000 rs:4 rs2:4
-# MULLO rs, rs2
-MULLO		1111 1101 0000 0001 rs:4 rs2:4
-
-# MVFACHI rd
-MVFACHI		1111 1101 0001 1111 0000 rd:4
-# MVFACMI rd
-MVFACMI		1111 1101 0001 1111 0010 rd:4
+# MVFACHI/MVFACLO/MVFACMI/MVFACGU #imm, An, rd
+MVFAC		1111 1101 0001 111 i1:1 a:1 i0:1 op:2 rd:4
 
 # MVFC cr, rd
 MVFC		1111 1101 0110 1010 cr:4 rd:4
 
-# MVTACHI rs
-MVTACHI		1111 1101 0001 0111 0000 rs:4
-# MVTACLO rs
-MVTACLO		1111 1101 0001 0111 0001 rs:4
+# MVTACHI/MVTACLO/MVTACGU rs, An
+MVTAC		1111 1101 0001 0111 a:1 0 op:2 rs:4
 
 # MVTC #imm, cr
 MVTC_i		1111 1101 0111 ..11 0000 cr:4		imm=%b3_li_10
@@ -473,8 +474,8 @@ PUSHC		0111 1110 1100 cr:4
 # PUSHM rs-rs2
 PUSHM		0110 1110 rs:4 rs2:4
 
-# RACW #imm
-RACW		1111 1101 0001 1000 000 imm:1 0000
+# RACW/RDACW/RACL/RDACL #imm, An
+RACx		1111 1101 0001 100 l:1 a:1 rd:1 0 imm:1 0000
 
 # REVL rs,rd
 REVL		1111 1101 0110 0111 .... ....		@b3_rd_rs
@@ -619,3 +620,51 @@ XOR_ir		1111 1101 0111 ..00 1101 ....		@b3_rd_li
 XOR_mr		1111 1100 0011 01.. .... ....		@b3_rd_ld_ub
 # XOR dsp[rs], rd
 XOR_mr		0000 0110 ..10 00.. 0000 1101 .... ....	@b4_rd_ldmi
+
+########
+# RXv2 additions
+
+# FADD/FSUB/FMUL rs, rs2, rd
+FADD_rrr	1111 1111 1010 rd:4 rs:4 rs2:4
+FSUB_rrr	1111 1111 1000 rd:4 rs:4 rs2:4
+FMUL_rrr	1111 1111 1011 rd:4 rs:4 rs2:4
+# XOR rs, rs2, rd
+XOR_rrr		1111 1111 0110 .... .... ....		@b3_rd_rs_rs2
+
+# FSQRT rs, rd / dsp[rs], rd
+FSQRT		1111 1100 1010 00.. .... ....		@b3_rd_ld_ul
+# FTOU rs, rd / dsp[rs], rd
+FTOU		1111 1100 1010 01.. .... ....		@b3_rd_ld_ul
+# UTOF rs, rd / dsp[rs].ub, rd
+UTOF		1111 1100 0101 01.. .... ....		@b3_rd_ld_ub
+# UTOF dsp[rs], rd
+UTOF		0000 0110 ..10 00.. 0001 0101 .... ....	@b4_rd_ldmi
+
+# STZ/STNZ rs, rd
+STZ_rr		1111 1100 0100 1011 rs:4 rd:4
+STNZ_rr		1111 1100 0100 1111 rs:4 rd:4
+
+########
+# RXv3 additions
+
+# BFMOV / BFMOVZ #slsb, #dlsb, #width, rs, rd (imm16 follows)
+BFMOV		1111 1100 0101 1 nz:1 10 rs:4 rd:4
+
+# SAVE / RSTR rs or #uimm8
+SAVE_RSTR	1111 1101 0111 0110 11 i:1 rstr:1 rs:4 imm:8
+
+# Double-precision FPU: 76 90 [rs2 op] [rd rs]
+# (the last byte is fetched by the translator, to keep the size tree simple)
+DFOP		0111 0110 1001 0000 rs2:4 op:4
+# DPUSHM.L/DPOPM.L (ctrl) and DPUSHM.D/DPOPM.D (DRn)
+DPUSHPOP	0111 0101 101 d:1 pop:1 000 start:4 n:4
+# MVFDR
+MVFDR		0111 0101 1001 0000 0001 1011
+# DMOV.L DRx, rd / MVFDC dcr, rd
+DMOV_from	1111 1101 0111 0101 1000 rd:4 rs:4 op:4
+# DMOV.L rs, DRx / MVTDC rs, dcr / ITOD / FTOD / UTOD
+DMOV_to		1111 1101 0111 0111 1000 rs:4 rd:4 op:4
+# DMOV.D DRs, dsp[rd] (dsp, then 'rs 0000' byte follow)
+DMOV_st		1111 1100 0111 10 ld:2 rd:4 1000
+# DMOV.D dsp[rs], DRd
+DMOV_ld		1111 1100 1100 10 ld:2 rs:4 1000

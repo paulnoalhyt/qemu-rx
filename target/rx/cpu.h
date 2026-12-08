@@ -42,6 +42,9 @@ FIELD(PSW, U, 17, 1)
 FIELD(PSW, PM, 20, 1)
 FIELD(PSW, IPL, 24, 4)
 
+/* TB flags: PSW.U / PSW.PM at their PSW positions, plus: */
+#define RX_TBFLAG_BE    (1u << 31)   /* big-endian data */
+
 /* FPSW define */
 REG32(FPSW, 0)
 FIELD(FPSW, RM, 0, 2)
@@ -71,6 +74,8 @@ enum {
     NUM_REGS = 16,
 };
 
+#define RX_NUM_BANKS 16
+
 typedef struct CPUArchState {
     /* CPU registers */
     uint32_t regs[NUM_REGS];    /* general registers */
@@ -90,7 +95,25 @@ typedef struct CPUArchState {
     uint32_t intb;              /* interrupt vector */
     uint32_t fintv;
     uint32_t fpsw;
-    uint64_t acc;
+    /* RXv2/v3: two 72-bit accumulators, bits 63:0 in acc[], 71:64 in accg[] */
+    uint64_t acc[2];
+    uint32_t accg[2];
+    uint32_t extb;              /* exception table base (RXv2+) */
+    uint32_t lock_flag;         /* MOVLI/MOVCO link flag */
+    uint32_t lock_addr;
+    /* RXv3 double-precision FPU */
+    uint64_t dr[16];
+    uint32_t dpsw;
+    uint32_t dcmr;
+    uint32_t decnt;
+    uint32_t depc;
+    /* RXv3 register save banks (SAVE/RSTR) */
+    struct {
+        uint32_t regs[16];
+        uint32_t usp, isp, fpsw;
+        uint64_t acc[2];
+        uint32_t accg[2];
+    } bank[RX_NUM_BANKS];
 
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
@@ -101,7 +124,20 @@ typedef struct CPUArchState {
     uint32_t req_ipl;           /* Requested interrupt level */
     uint32_t ack_irq;           /* execute irq */
     uint32_t ack_ipl;           /* execute ipl */
+    uint32_t fir_irq;           /* Requested fast interrupt vector */
     float_status fp_status;
+    float_status dfp_status;
+    /*
+     * Emulate the GNURX 14.2 toolchain's view of the DFPU instead of the
+     * hardware manual: DMOV.D displacements scaled by 4 (binutils) and the
+     * DCMPUN result inverted (gcc rx.md cbranchdf4).
+     */
+    bool gnurx_dfpu_compat;
+    /*
+     * Data endianness (OFSM.MDE, "big-endian" property). Not changed by a
+     * CPU reset; instruction codes are little endian in both modes.
+     */
+    bool big_endian;
     qemu_irq ack;               /* Interrupt acknowledge */
 } CPURXState;
 
@@ -140,17 +176,24 @@ hwaddr rx_cpu_get_phys_addr_debug(CPUState *cpu, vaddr addr);
 void rx_cpu_dump_state(CPUState *cpu, FILE *f, int flags);
 int rx_cpu_gdb_read_register(CPUState *cpu, GByteArray *buf, int reg);
 int rx_cpu_gdb_write_register(CPUState *cpu, uint8_t *buf, int reg);
+void rx_cpu_register_gdb_regs(CPUState *cs);
 
 void rx_translate_init(void);
 void rx_translate_code(CPUState *cs, TranslationBlock *tb,
                        int *max_insns, vaddr pc, void *host_pc);
 void rx_cpu_unpack_psw(CPURXState *env, uint32_t psw, int rte);
+G_NORETURN void rx_raise_exception(CPURXState *env, int index,
+                                uintptr_t retaddr);
+void rx_update_fpsw(CPURXState *env, float32 ret, uintptr_t retaddr);
+void rx_set_dpsw(CPURXState *env, uint32_t val);
 
 #define CPU_INTERRUPT_SOFT CPU_INTERRUPT_TGT_INT_0
 #define CPU_INTERRUPT_FIR  CPU_INTERRUPT_TGT_INT_1
+#define CPU_INTERRUPT_NMI  CPU_INTERRUPT_TGT_EXT_0
 
 #define RX_CPU_IRQ 0
 #define RX_CPU_FIR 1
+#define RX_CPU_NMI 2
 
 static inline uint32_t rx_cpu_pack_psw(CPURXState *env)
 {
